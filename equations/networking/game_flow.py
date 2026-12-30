@@ -81,7 +81,7 @@ def start_shake(new_game, is_restart):
             "division": division,
             "game_started": True,
             "game_finished": False,
-            "tournament": None,
+            "tournament": game.tournament,
             "players": current_players,
             "spectators": rooms_info[room]["spectators"],
             "sockets": rooms_info[room]["sockets"],
