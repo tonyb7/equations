@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import tempfile
 import unittest
@@ -10,7 +12,7 @@ os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(_db_dir.name, "equation
 import equations  # noqa: E402
 from equations import db  # noqa: E402
 from equations.data import rooms_info, socket_info, user_info  # noqa: E402
-from equations.models import Game, Tournaments  # noqa: E402
+from equations.models import Game, Groups, Tournaments  # noqa: E402
 
 
 class AppSmokeTest(unittest.TestCase):
@@ -169,3 +171,114 @@ class AppSmokeTest(unittest.TestCase):
         finally:
             for client in clients:
                 client.disconnect()
+
+    def create_tournament(self, tourid, games):
+        group = Groups(id=tourid, name="Host", owners={"owners": ["coach"]})
+        tables = [
+            {"gameid": game.nonce, "player1": game.players[0], "player2": game.players[1],
+             "player3": game.players[2] if len(game.players) == 3 else ""}
+            for game in games
+        ]
+        tournament = Tournaments(id=tourid, name="Final", group_id=group.id, table_info={"tables": tables})
+        with equations.app.app_context():
+            db.session.add_all([group, tournament, *games])
+            db.session.commit()
+
+    def test_only_host_owners_can_export_scores(self):
+        self.create_tournament("final", [
+            Game("BE01", tournament="final", ended=True, players=['Ana,"É"', "=1+2", "jo"],
+                 p1scores=[0, 6, 4], p2scores=[0, 2, 4], p3scores=[0, 4, 2]),
+            # Older matches lost their tournament ID when play started.
+            Game("AE02", ended=True, players=["+sam", "lin\nlee"], p1scores=[0, 2], p2scores=[0, 2]),
+        ])
+        url = "/tournament/final/scores.csv"
+        with equations.app.test_client() as client:
+            for username in (None, "jo"):
+                if username:
+                    with client.session_transaction() as session:
+                        session["username"] = username
+                self.assertNotIn(url.encode(), client.get("/tournament/final/").data)
+                self.assertEqual(client.get(url).status_code, 403)
+
+            with client.session_transaction() as session:
+                session["username"] = "coach"
+            page = client.get("/tournament/final/").data
+            self.assertIn(url.encode(), page)
+            self.assertIn(b"Export scores (CSV)", page)
+            response = client.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.mimetype, "text/csv")
+            self.assertIn("attachment", response.headers["Content-Disposition"])
+            self.assertIn("final-scores.csv", response.headers["Content-Disposition"])
+            self.assertTrue(response.cache_control.no_store)
+            rows = list(csv.reader(io.StringIO(response.get_data(as_text=True))))
+            self.assertEqual(rows, [
+                ["Username", "Room ID", "Total score", "Match points"],
+                ['Ana,"É"', "BE01", "10", "6"],
+                ["'=1+2", "BE01", "6", "3"],
+                ["jo", "BE01", "6", "3"],
+                ["'+sam", "AE02", "2", "5"],
+                ["lin\nlee", "AE02", "2", "5"],
+            ])
+
+    def test_score_export_waits_for_all_matches_to_finish(self):
+        self.create_tournament("spring", [
+            Game("AA01", tournament="spring", ended=True, players=["a", "b"], p1scores=[6], p2scores=[4]),
+            Game("AA02", tournament="spring", players=["c", "d"]),
+        ])
+        player = equations.socketio.test_client(equations.app)
+        self.addCleanup(player.disconnect)
+        player.emit("register_client", {"name": "c", "room": "AA02"})
+        player.emit("start_game")
+        with equations.app.app_context():
+            self.assertEqual(db.session.get(Game, "AA02").tournament, "spring")
+
+        url = "/tournament/spring/scores.csv"
+        with equations.app.test_client() as client:
+            with client.session_transaction() as session:
+                session["username"] = "coach"
+            self.assertNotIn(url.encode(), client.get("/tournament/spring/").data)
+            self.assertEqual(client.get(url).status_code, 409)
+            player.emit("game_over")
+            self.assertIn(url.encode(), client.get("/tournament/spring/").data)
+            self.assertEqual(client.get(url).status_code, 200)
+
+    def test_score_export_rejects_missing_or_unrelated_games(self):
+        self.create_tournament("empty", [])
+        self.create_tournament("other", [
+            Game("AE03", tournament="another", ended=True, players=["a", "b"]),
+        ])
+        self.create_tournament("legacy", [Game("AE04", ended=True, players=["a", "b"])])
+        self.create_tournament("missing", [Game("AE05", ended=True, players=["a", "b"])])
+        with equations.app.app_context():
+            db.session.get(Game, "AE04").players = ["c", "d"]
+            db.session.delete(db.session.get(Game, "AE05"))
+            db.session.commit()
+
+        with equations.app.test_client() as client:
+            with client.session_transaction() as session:
+                session["username"] = "coach"
+            self.assertEqual(client.get("/tournament/unknown/scores.csv").status_code, 404)
+            for tourid in ("empty", "other", "legacy", "missing"):
+                self.assertEqual(client.get(f"/tournament/{tourid}/scores.csv").status_code, 409)
+
+    def test_match_points_cover_two_and_three_player_ties(self):
+        from equations.views.tournaments import _match_points
+
+        for totals, points in [
+            ([4, 8], [4, 6]),
+            ([8, 8], [5, 5]),
+            ([6, 4, 8], [4, 2, 6]),
+            ([8, 6, 8], [5, 2, 5]),
+            ([6, 8, 6], [3, 6, 3]),
+            ([8, 8, 8], [4, 4, 4]),
+        ]:
+            with self.subTest(totals=totals):
+                self.assertEqual(list(_match_points(totals)), points)
+
+    def test_csv_text_protects_formula_prefixes(self):
+        from equations.views.tournaments import _csv_text
+
+        for prefix in ("=", "+", "-", "@", "\t", "\r", "\n", "  =", "＝", "\ufeff="):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(_csv_text(prefix + "test"), "'" + prefix + "test")

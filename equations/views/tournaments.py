@@ -1,8 +1,13 @@
 """Handle tournament setup."""
 
-import re
 import copy
+import csv
+import io
+import re
+
 import flask
+from werkzeug.utils import secure_filename
+
 import equations
 from equations.models import Groups, Tournaments, Game, User
 from equations.views.index import generate_gameid
@@ -54,13 +59,90 @@ def create_tournament(groupid):
 
     return flask.render_template('create_tournament.html', **context)
 
+
+def _is_host_owner(group):
+    return 'username' in flask.session and flask.session['username'] in group.owners.get("owners", [])
+
+
+def _completed_games(tournament):
+    """Return all finished matches in table order, or none if results are incomplete."""
+    tables = tournament.table_info.get("tables", [])
+    if not tables:
+        return []
+
+    room_ids = [table["gameid"] for table in tables]
+    results = Game.query.with_entities(
+        Game.nonce, Game.tournament, Game.players, Game.p1scores, Game.p2scores, Game.p3scores
+    ).filter(Game.nonce.in_(room_ids), Game.ended.is_(True))
+    games = {game.nonce: game for game in results}
+    if len(games) != len(tables):
+        return []
+
+    for table in tables:
+        game = games[table["gameid"]]
+        if len(game.players or []) not in (2, 3):
+            return []
+        if game.tournament is None:
+            # Older games cleared their tournament ID on start. Require the same roster.
+            seats = [table.get(key) for key in ("player1", "player2", "player3")]
+            if game.players != [player for player in seats if player]:
+                return []
+        elif game.tournament != tournament.id:
+            return []
+
+    return [games[room] for room in room_ids]
+
+
+def _match_points(totals):
+    """AGLOA rule XII awards tied players the average points for their places."""
+    awards = (6, 4, 2)
+    ranked = sorted(totals, reverse=True)
+    for total in totals:
+        place = ranked.index(total)
+        tied = ranked.count(total)
+        yield sum(awards[place:place + tied]) // tied
+
+
+def _csv_text(value):
+    # CSV quoting alone does not stop spreadsheet apps evaluating a formula.
+    if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(tuple("=+-@＝＋－＠\ufeff")):
+        return "'" + value
+    return value
+
+
+@equations.app.route("/tournament/<tourid>/scores.csv")
+def export_tournament_scores(tourid):
+    tournament = equations.db.get_or_404(Tournaments, tourid)
+    group = equations.db.get_or_404(Groups, tournament.group_id)
+    if not _is_host_owner(group):
+        flask.abort(403)
+
+    games = _completed_games(tournament)
+    if not games:
+        flask.abort(409, description="Scores are available once all tournament tables have finished.")
+
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, quoting=csv.QUOTE_NONNUMERIC)
+    writer.writerow(["Username", "Room ID", "Total score", "Match points"])
+    for game in games:
+        scores = (game.p1scores, game.p2scores, game.p3scores)
+        totals = [sum(values or []) for values in scores[:len(game.players)]]
+        for player, total, points in zip(game.players, totals, _match_points(totals)):
+            writer.writerow([_csv_text(player), _csv_text(game.nonce), total, points])
+
+    response = flask.Response(output.getvalue(), mimetype="text/csv")
+    response.headers.set("Content-Disposition", "attachment", filename=secure_filename(f"{tourid}-scores.csv"))
+    response.cache_control.no_store = True
+    return response
+
+
 def construct_tournament_context(tournament, group, editor):
     context = {
         "tourid": tournament.id,
         "tourname": tournament.name,
         "groupname": group.name,
         "editor": editor,
-        "owner": 'username' in flask.session and flask.session['username'] in group.owners["owners"],
+        "owner": _is_host_owner(group),
         "unassigned": [],
         "registered_players": ', '.join(tournament.players) if tournament.players is not None and len(tournament.players) > 0 else 'None',
         "participating_groups": 'None',
@@ -70,6 +152,8 @@ def construct_tournament_context(tournament, group, editor):
         "can_deregister": False if tournament.players is None else 
             'username' in flask.session and flask.session['username'] in tournament.players,
     }
+
+    context["can_export_scores"] = context["owner"] and bool(_completed_games(tournament))
 
     participating_groups = []
     if tournament.groups is not None:  # to make sure old tournaments (which had no group column) don't break...

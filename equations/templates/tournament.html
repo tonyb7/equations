@@ -43,6 +43,12 @@
             <a href="/tournament/{{ tourid }}/edit/"><button>Assign Tables</button></a>
         {% endif %}
         
+        {% if can_export_scores %}
+            <form action="{{ url_for('export_tournament_scores', tourid=tourid) }}" method="get">
+                <button type="submit">Export scores (CSV)</button>
+            </form>
+        {% endif %}
+
         <table>
             <tr>
                 <th><u>Player 1</u></th>
